@@ -8,6 +8,7 @@ import android.provider.MediaStore
 import android.provider.MediaStore.MediaColumns.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.time.YearMonth
 
 // Only a previously observed trash entry can contribute to the estimate.
 internal data class Savings(val recovered:Long, val pending:Long, val limited:Boolean)
@@ -23,7 +24,8 @@ internal class History(private val context: Context) {
         if(version==null || keys.size!=sizes.size) return
         val edit=prefs.edit()
         if(prefs.getString("version",null)!=version) {
-            edit.clear().putLong("total",prefs.getLong("total",0))
+            // Media IDs can change after a rescan. Keep the historical aggregates.
+            prefs.all.keys.filter { it.startsWith("content:") }.forEach { edit.remove(it) }
         }
         edit.putString("version",version)
         keys.forEachIndexed { index,key -> edit.putLong(key,-sizes[index].coerceAtLeast(0L)) }
@@ -77,6 +79,7 @@ internal class History(private val context: Context) {
         val version=snapshot["version"] as? String ?: return current()
         val changes=mutableMapOf<String,Long?>()
         var added=0L
+        var removed=0L
         var limited=false
         val checked=mutableSetOf<Boolean>()
         withContext(Dispatchers.IO) {
@@ -110,6 +113,7 @@ internal class History(private val context: Context) {
                             false -> changes[key]=null // restored
                             null -> if(size>0L){
                                 added+=size
+                                removed++
                                 changes[key]=null
                             } else limited=true
                         }
@@ -121,7 +125,17 @@ internal class History(private val context: Context) {
             return current(true)
         val edit=prefs.edit()
         changes.forEach { (key,value)-> if(value==null) edit.remove(key) else edit.putLong(key,value) }
+        if(removed>0){
+            val key="freed:${YearMonth.now()}"
+            edit.putLong(key,prefs.getLong(key,0L)+added)
+            edit.putLong("removed",prefs.getLong("removed",0L)+removed)
+        }
         edit.putLong("total",prefs.getLong("total",0)+added).apply()
         return current(limited)
+    }
+
+    suspend fun statistics():ReviewStats = withContext(Dispatchers.Default){
+        val decisions=context.getSharedPreferences("decisions",Context.MODE_PRIVATE)
+        summarize(decisions.all,prefs.all)
     }
 }

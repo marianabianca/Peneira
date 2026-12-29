@@ -19,11 +19,8 @@ import androidx.compose.foundation.gestures.*
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.PagerState
 import androidx.compose.foundation.pager.rememberPagerState
-import androidx.compose.foundation.selection.selectable
-import androidx.compose.ui.semantics.*
 import androidx.compose.foundation.lazy.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
@@ -40,22 +37,21 @@ import kotlinx.coroutines.*
 import java.time.*
 import java.time.format.DateTimeFormatter
 
-private data class Item(val uri: Uri, val folder:String, val bytes:Long, val date:Long,
-                        val video:Boolean, val key:String, val addedSeconds:Long) {
-    val day = Instant.ofEpochMilli(date).atZone(ZoneId.systemDefault()).toLocalDate()
-    val month = day.toString().take(7)
+internal data class Item(val uri: Uri, override val folder:String, val bytes:Long, override val date:Long,
+                        override val video:Boolean, override val key:String, val addedSeconds:Long, val filename:String):AlbumMedia {
+    override val day = Instant.ofEpochMilli(date).atZone(ZoneId.systemDefault()).toLocalDate()
 }
 private fun ContentResolver.scan():List<Item> = buildList {
     for (video in listOf(false,true)) {
         val volume = MediaStore.VOLUME_EXTERNAL_PRIMARY
         val base = if(video) MediaStore.Video.Media.getContentUri(volume)
                    else MediaStore.Images.Media.getContentUri(volume)
-        query(base,arrayOf("_id",RELATIVE_PATH,SIZE,DATE_TAKEN,DATE_ADDED,GENERATION_ADDED),
+        query(base,arrayOf("_id",RELATIVE_PATH,SIZE,DATE_TAKEN,DATE_ADDED,GENERATION_ADDED,DISPLAY_NAME),
             "$IS_TRASHED=0 AND $IS_PENDING=0",null,null)?.use { c ->
             while(c.moveToNext()){
                 val uri = ContentUris.withAppendedId(base,c.getLong(0))
                 val date = c.getLong(3).takeIf { it>0 } ?: c.getLong(4)*1000L
-                add(Item(uri,c.getString(1) ?: "",c.getLong(2),date,video,"$uri#${c.getLong(5)}",c.getLong(4)))
+                add(Item(uri,c.getString(1) ?: "",c.getLong(2),date,video,"$uri#${c.getLong(5)}",c.getLong(4),c.getString(6).orEmpty()))
             }
         }
     }
@@ -67,6 +63,12 @@ private val mint @Composable get() = if(LocalDark.current) Color(0xff204f46) els
 private val ink @Composable get() = if(LocalDark.current) Color(0xfffff4ff) else Color(0xff342842)
 
 private val LocalDark=compositionLocalOf { true }
+internal val neutralCard:Color
+    @Composable get() {
+        val surface=MaterialTheme.colorScheme.surfaceContainerHigh
+        val gray=if(LocalDark.current) Color(0xff262628) else Color(0xffededee)
+        return lerp(surface,gray,.75f)
+    }
 private val fmt=DateTimeFormatter.ofPattern("dd/MM/yyyy")
 private fun Long.dayUTC()=Instant.ofEpochMilli(this).atZone(ZoneOffset.UTC).toLocalDate()
 
@@ -122,14 +124,39 @@ class MainActivity : ComponentActivity() {
     private fun Gallery(mode:Int,changeTheme:(Int)->Unit){
         val prefs = remember { getSharedPreferences("decisions",MODE_PRIVATE) }
         val choices = remember { mutableStateMapOf<String,Boolean>().apply {
-            prefs.all.forEach { (k,v) -> if(v is Boolean) put(k,v) }
+            prefs.all.forEach { (k,v) -> if(k.startsWith("content:") && v is Boolean) put(k,v) }
         } }
+        val clock=remember { ReviewClock() }
+        var countedMonth by rememberSaveable {mutableStateOf<String?>(null)}
+        val trackingStart=remember {
+            prefs.getString("_statsStart",null) ?: LocalDate.now().toString().also {
+                prefs.edit().putString("_statsStart",it).apply()
+            }
+        }
         val sequence=remember { mutableMapOf<String,Long>().apply {
             prefs.all.forEach { (k,v) -> if(k.startsWith("order:") && v is Long) put(k.removePrefix("order:"),v) }
         } }
         var resetDeck by remember { mutableIntStateOf(0) }
-        fun decide(key:String, mark:Boolean?, review:Boolean=false){
+        fun decide(key:String, mark:Boolean?, review:Boolean=false, moved:Boolean=false){
             val edit = prefs.edit()
+            if(moved) edit.putBoolean("moved:$key",true) else edit.remove("moved:$key")
+            if(moved || (review && mark!=null)){
+                val month=YearMonth.now().toString()
+                if(countedMonth!=month){
+                    edit.putLong("sessions:$month",prefs.getLong("sessions:$month",0L)+1)
+                    countedMonth=month
+                }
+            }
+            val timing="duration:$key"
+            if(review){
+                val delta=if(mark==null) -prefs.getLong(timing,0L) else clock.take(SystemClock.elapsedRealtime())
+                if(delta!=0L){
+                    edit.putLong("_millis",(prefs.getLong("_millis",0L)+delta).coerceAtLeast(0L))
+                    edit.putLong("_samples",(prefs.getLong("_samples",0L)+(if(delta>0) 1 else -1)).coerceAtLeast(0L))
+                }
+                if(delta>0) edit.putLong(timing,delta)
+            }
+            if(mark==null || moved) edit.remove(timing)
             if(mark==null){ choices.remove(key); edit.remove(key) }
             else { choices[key]=mark; edit.putBoolean(key,mark) }
             if(review && mark!=null){
@@ -160,8 +187,17 @@ class MainActivity : ComponentActivity() {
         var baseline by rememberSaveable { mutableLongStateOf(0L) }
         var weekStart by rememberSaveable { mutableLongStateOf(0L) }
         var weekEnd by rememberSaveable { mutableLongStateOf(0L) }
-        fun home(){ shortcut=null;screen=0 }
+        var sample by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
+        val deferred=remember { mutableSetOf<String>() }
+        var pins by remember { mutableStateOf(readPins(this)) }
+        var focus by remember { mutableStateOf(false) }
+        var movingNow by remember { mutableStateOf(false) }
+        fun clearDeferred(){
+            if(deferred.isNotEmpty()) { deferred.clear();resetDeck++ }
+        }
+        fun home(){ clearDeferred();focus=false;shortcut=null;sample=arrayListOf();screen=0 }
         var folder by rememberSaveable { mutableStateOf("") }
+        var exact by rememberSaveable { mutableStateOf(false) }
         var start by rememberSaveable { mutableStateOf<Long?>(null) }
         var end by rememberSaveable { mutableStateOf<Long?>(null) }
         var menu by rememberSaveable { mutableStateOf("") }
@@ -181,9 +217,6 @@ class MainActivity : ComponentActivity() {
         var savings by remember { mutableStateOf(history.current()) }
         val palette=MaterialTheme.colorScheme
         val tone=palette.primaryContainer
-        val action=ButtonDefaults.buttonColors(tone,palette.onPrimaryContainer,
-            tone,palette.onPrimaryContainer.copy(alpha=.55f))
-        val panel=lerp(tone,Color.Black,if(LocalDark.current) .23f else .085f)
         val summaryPager=rememberPagerState(pageCount={4})
         val scope = rememberCoroutineScope()
         val version = refresh.intValue
@@ -209,6 +242,7 @@ class MainActivity : ComponentActivity() {
             val key=moving
             val path=target
             if(result.resultCode==Activity.RESULT_OK && key!=null){
+                movingNow=true
                 scope.launch {
                     val ok=withContext(Dispatchers.IO){
                         runCatching {
@@ -216,8 +250,11 @@ class MainActivity : ComponentActivity() {
                                 ContentValues().apply { put(RELATIVE_PATH,path) },null,null)==1
                         }.getOrDefault(false)
                     }
-                    if(ok) decide(key,false)
-                    message=if(ok) "Movido para $path" else "O Android não permitiu mover para essa pasta."
+                    if(ok) {
+                        decide(key,false,moved=true)
+                        android.widget.Toast.makeText(this@MainActivity,"Movido para $path",android.widget.Toast.LENGTH_SHORT).show()
+                    } else message="O Android não permitiu mover para essa pasta."
+                    movingNow=false
                     refresh.intValue++
                 }
             }
@@ -227,13 +264,19 @@ class MainActivity : ComponentActivity() {
         val folders=remember(all){all.map { it.folder }.filter { it.isNotBlank() }.distinct().sorted()}
         val first=start?.dayUTC()
         val last=end?.dayUTC() ?: first
+        val mediaFilter=AlbumFilter(first,last,kind)
         val active=shortcut.takeIf { screen==1 && access }
-        val filtered=remember(all,folder,first,last,kind,order,active,baseline,weekStart,weekEnd){
+        val randomReview=screen==1 && sample.isNotEmpty() && access
+        val filtered=remember(all,folder,exact,mediaFilter,order,active,baseline,weekStart,weekEnd,randomReview,sample){
+            if(randomReview){
+                val keys=sample.toHashSet()
+                val available=all.asSequence().filter { it.key in keys }.associateBy { it.key }
+                return@remember sample.mapNotNull { available[it] }
+            }
             val week=weekStart..weekEnd
             all.filter {
                 if(active!=null) active.includes(it.addedSeconds,week,it.key in choices,sequence[it.key],baseline)
-                else it.folder.startsWith(folder) && (first==null || it.day>=first && it.day<=requireNotNull(last)) &&
-                    (kind==0 || it.video==(kind==2))
+                else inFolder(it.folder,folder,exact) && mediaFilter.accepts(it)
             }.sortedBy {
                 when(order){1 -> -it.bytes; 2 -> it.bytes; 3 -> it.date; else -> -it.date}
             }
@@ -241,22 +284,50 @@ class MainActivity : ComponentActivity() {
         val marked by remember(all){ derivedStateOf { all.filter { choices[it.key]==true } } }
 
         val deck=remember(filtered,version,busy,resetDeck){
-            ReviewDeck(filtered,{choices[it.key]},{sequence[it.key]})
+            ReviewDeck(filtered,{choices[it.key]},{sequence[it.key]},{it.key in deferred})
         }
         var remaining by remember(deck){mutableIntStateOf(deck.remaining)}
+        LaunchedEffect(screen,busy,version,remaining>0,access){
+            if(screen!=1) countedMonth=null
+            if(screen==1 && access && !busy && remaining>0) clock.start(SystemClock.elapsedRealtime())
+            else clock.pause()
+        }
+        DisposableEffect(clock){
+            val observer=androidx.lifecycle.LifecycleEventObserver { _,event ->
+                if(event==androidx.lifecycle.Lifecycle.Event.ON_PAUSE) clock.pause()
+            }
+            lifecycle.addObserver(observer)
+            onDispose { lifecycle.removeObserver(observer) }
+        }
         var markedCount by remember(deck,all){mutableIntStateOf(marked.size)}
         var undoCycle by remember { mutableIntStateOf(0) }
         fun undoLast(){
             if(busy) return
             val previous=deck.undo() ?: return
             if(choices[previous.key]==true) markedCount--
-            decide(previous.key,null,review=true)
+            if(!deferred.remove(previous.key)) decide(previous.key,null,review=true)
             remaining=deck.remaining
             feedback=null
             undoCycle++
             screen=1
         }
-        BackHandler(screen!=0){ home() }
+        val review=screen==1 && access
+        val focused=review && focus && remaining>0
+        BackHandler(screen!=0){ if(focused) focus=false else home() }
+        val canAct=!busy && !movingNow && moving==null
+        fun requestMove(source:Item,path:String){
+            if(movingNow || busy || path==source.folder || path !in folders || source!=deck.peek()) {
+                moving=null
+                message="O arquivo ou a pasta mudou. Confira a seleção."
+                return
+            }
+            try {
+                val intent=MediaStore.createWriteRequest(contentResolver,listOf(source.uri))
+                moving=source.key
+                target=path
+                write.launch(IntentSenderRequest.Builder(intent.intentSender).build())
+            } catch(e:Exception){moving=null;target="";message="Não foi possível solicitar a mudança."}
+        }
         var expanded by remember { mutableStateOf<Item?>(null) }
         expanded?.let { media ->
             FullPage({expanded=null}){
@@ -265,11 +336,61 @@ class MainActivity : ComponentActivity() {
             }
         }
         val themes=listOf("Sistema","Escuro","Claro")
+        val dates=when {
+            first==null -> "Todas as datas"
+            first==last -> first.format(fmt)
+            else -> first.format(fmt)+" – "+last?.format(fmt)
+        }
+        val types=listOf("Fotos e vídeos","Fotos","Vídeos")
+        val orders=listOf("Mais recentes","Maiores primeiro","Menores primeiro","Mais antigos")
+        fun selectMedia(){
+            menu=""
+            if(!access && prefs.getBoolean("_asked",false) && permissions.none { shouldShowRequestPermissionRationale(it) })
+                startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,Uri.parse("package:$packageName")))
+            else {
+                prefs.edit().putBoolean("_asked",true).apply()
+                request.launch(permissions.toTypedArray())
+            }
+        }
         when(menu){
+            "atalhos" -> PinManager(folders,pins,{menu=""}){ selected ->
+                savePins(this,selected)
+                pins=selected
+                menu=""
+            }
             "lixeira" -> TrashScreen(history,version,{menu=""},{ refresh.intValue++ })
-            "tema" -> Picker("Tema",themes,{menu=""}){changeTheme(themes.indexOf(it));menu=""}
-            "pasta" -> Folders(folders,folder,false,{menu=""}){folder=it;menu=""}
-            "datas" -> CalendarScreen(start,end,{menu=""}){a,b->start=a;end=b;menu=""}
+            "tema" -> HomeSheet(LocalDark.current,"Tema",{menu=""}){
+                SheetChoices("",themes,mode){changeTheme(it)}
+            }
+            "opcoes" -> HomeSheet(LocalDark.current,"Opções de revisão",{menu=""}){
+                SheetAction("Selecionar mais fotos e vídeos"){selectMedia()}
+                SheetAction("Rever itens mantidos neste filtro",!busy && filtered.any { choices[it.key]==false }){
+                    filtered.filter { choices[it.key]==false }.forEach {decide(it.key,null)}
+                    menu=""
+                }
+            }
+            "filtros" -> FilterSheet(LocalDark.current,dates,types,kind,orders,order,
+                calendar={menu="datas"},setKind={kind=it},setOrder={order=it},
+                reset={start=null;end=null;kind=0;order=0},close={menu=""})
+            "pasta" -> AlbumPage(
+                all,choices.toMap(),folder,exact,mediaFilter,busy,version,
+                close={menu=""},directories={menu="diretorios"},
+                choose={path,review ->
+                    folder=path
+                    exact=path.isNotEmpty()
+                    menu=""
+                    if(review) screen=1
+                },
+                random={keys -> sample=keys;menu="";screen=1},
+                filters={
+                    Field("Período",dates,tone){menu="datasAlbum"}
+                    Choice("Tipo",types,types[kind],tone){kind=it}
+                    Choice("Ordem",orders,orders[order],tone){order=it}
+                    TextButton({start=null;end=null;kind=0;order=0}){Text("Limpar filtros")}
+                })
+            "diretorios" -> Folders(folders,folder,false,{menu="pasta"}){folder=it;exact=false;menu=""}
+            "datasAlbum" -> CalendarScreen(start,end,{menu="pasta"}){a,b->start=a;end=b;menu="pasta"}
+            "datas" -> CalendarScreen(start,end,{menu="filtros"}){a,b->start=a;end=b;menu="filtros"}
         }
         if(message!="") AlertDialog(onDismissRequest={message=""},text={Text(message)},
             confirmButton={TextButton({message=""}){Text("Entendi")}})
@@ -277,107 +398,81 @@ class MainActivity : ComponentActivity() {
             val source=all.find { it.key==moving }
             val paths=folders.filter { it!=source?.folder }
             Folders(paths,"",true,{moving=null}){ path ->
-                try {
-                    val intent=MediaStore.createWriteRequest(contentResolver,listOf(requireNotNull(source).uri))
-                    target=path
-                    write.launch(IntentSenderRequest.Builder(intent.intentSender).build())
-                } catch(e:Exception){moving=null;target="";message="Não foi possível solicitar a mudança."}
+                if(source!=null) requestMove(source,path) else moving=null
             }
         }
-        Column(Modifier.safeDrawingPadding().padding(horizontal=20.dp,vertical=8.dp),
-            verticalArrangement=Arrangement.spacedBy(12.dp)){
-            Row(verticalAlignment=Alignment.CenterVertically){
-                if(screen==0) Icon(painterResource(R.drawable.peneira),null,
-                    Modifier.size(46.dp).background(palette.primaryContainer,round)
-                        .graphicsLayer { scaleX=1.25f; scaleY=1.25f },
-                    tint=palette.onPrimaryContainer)
-                else TextButton({home()}){Text("← Início")}
-                val title=when(active){
-                    Shortcut.WEEK -> "Esta semana"
-                    Shortcut.ALL -> "Sem revisão"
-                    null -> listOf("Peneira","Revisão","Marcados")[screen]
-                }
-                Text(title,Modifier.padding(start=8.dp).weight(1f),
-                    fontSize=26.sp,fontWeight=FontWeight.Bold)
-                if(screen==0) TextButton({menu="tema"}){Text("Tema · "+themes[mode])}
-            }
-            if(busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-            if(!access || screen==0){
-                Column(Modifier.weight(1f).verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(10.dp)){
-                    CompositionLocalProvider(LocalContentColor provides palette.onPrimaryContainer){
-                        SummaryCarousel(summaryPager,panel,all,choices,folder,marked,busy,access,{screen=2}){mode,week ->
-                            baseline=prefs.getLong("_lastOrder",0L)
-                            weekStart=week.first
-                            weekEnd=week.last
-                            shortcut=mode
-                            screen=1
-                        }
-                        Column(Modifier.fillMaxWidth().background(panel,round).padding(20.dp,16.dp)){
-                            Row(verticalAlignment=Alignment.CenterVertically){
-                                Text("Espaço recuperado",Modifier.weight(1f),fontWeight=FontWeight.SemiBold)
-                                Text(sizeOf(savings.recovered),fontSize=24.sp,fontWeight=FontWeight.Bold)
-                            }
-                            if(savings.pending>0) Text("Aguardando confirmação · "+sizeOf(savings.pending),
-                                style=MaterialTheme.typography.bodyMedium)
-                            if(savings.limited && savings.pending>0)
-                                Text("Não foi possível verificar todos os itens da lixeira.",style=MaterialTheme.typography.bodySmall)
-                            OutlinedButton({menu="lixeira"},colors=ButtonDefaults.outlinedButtonColors(contentColor=palette.onPrimaryContainer)){
-                                Text("Abrir lixeira")
-                            }
-                        }
+        if(screen==0 || (!access && screen!=3)){
+            HomePage(
+                dark=LocalDark.current,theme=themes[mode],busy=busy,access=access,
+                folder=folder.trimEnd('/').ifEmpty{"Todas as pastas"},
+                filters=listOf(types[kind],dates,orders[order]).joinToString(" · "),
+                recovered=sizeOf(savings.recovered),
+                pending=if(savings.pending>0) sizeOf(savings.pending) else null,limited=savings.limited,
+                onTheme={menu="tema"},onTrash={menu="lixeira"},onStats={screen=3},
+                onOptions={menu="opcoes"},onFolder={menu="pasta"},onFilters={menu="filtros"},
+                onAccess={selectMedia()},
+                summary={
+                    SummaryCarousel(summaryPager,all,choices,folder,exact,marked,busy,{screen=2}){mode,week ->
+                        baseline=prefs.getLong("_lastOrder",0L)
+                        weekStart=week.first
+                        weekEnd=week.last
+                        shortcut=mode
+                        screen=1
                     }
-                    if(access){
-                        Text("Filtros da revisão",fontSize=21.sp,fontWeight=FontWeight.SemiBold)
-                        Field("Pasta",folder.ifEmpty{"Todas as pastas"},tone){menu="pasta"}
-                        val dates=when {
-                            first==null -> "Todas as datas"
-                            first==last -> first.format(fmt)
-                            else -> first.format(fmt)+" – "+last?.format(fmt)
-                        }
-                        Field("Período",dates,tone){menu="datas"}
-                        val types=listOf("Fotos e vídeos","Fotos","Vídeos")
-                        Choice("Tipo",types,types[kind],tone){kind=it}
-                        val orders=listOf("Mais recentes","Maiores primeiro","Menores primeiro","Mais antigos")
-                        Choice("Ordem",orders,orders[order],tone){order=it}
-                        if(filtered.any { choices[it.key]==false }) OutlinedButton({
-                            filtered.filter { choices[it.key]==false }.forEach {decide(it.key,null)}
-                        },Modifier.fillMaxWidth()){Text("Rever itens mantidos neste filtro")}
-                    } else Text("Escolha quais fotos e vídeos quer organizar. Seus arquivos ficam no celular.")
-                    Button({
-                        if(!access && prefs.getBoolean("_asked",false) && permissions.none { shouldShowRequestPermissionRationale(it) })
-                            startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,Uri.parse("package:$packageName")))
-                        else {
-                            prefs.edit().putBoolean("_asked",true).apply()
-                            request.launch(permissions.toTypedArray())
-                        }
-                    },Modifier.fillMaxWidth(),colors=if(access) action else ButtonDefaults.buttonColors()){
-                        Text(if(access) "Selecionar mais fotos e vídeos" else "Permitir acesso à galeria")
-                    }
-                }
-                if(access){
-                    if(deck.canUndo && !busy) TextButton({undoLast()},Modifier.fillMaxWidth()){
-                        Text("Desfazer última decisão neste filtro")
-                    }
+                },
+                review={
                     ReviewAction(remaining,filtered.size,marked.size,busy,
                         onReview={screen=1},onMarked={screen=2})
+                })
+            return
+        }
+        val short=androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp<590
+        val layout=if(review && short && !focused)
+            Modifier.verticalScroll(rememberScrollState()).height(640.dp) else Modifier.fillMaxSize()
+        Column(Modifier.safeDrawingPadding().then(layout).padding(horizontal=if(review) 12.dp else 20.dp,vertical=8.dp),
+            verticalArrangement=Arrangement.spacedBy(if(review) 7.dp else 12.dp)){
+            if(review){
+                val heading=when {
+                    randomReview -> "Aleatório"
+                    active==Shortcut.WEEK -> "Esta semana"
+                    active==Shortcut.ALL -> "Sem revisão"
+                    folder.isNotBlank() -> folder.trimEnd('/').substringAfterLast('/')
+                    else -> "Revisão"
                 }
+                if(!focused) ReviewHeader(heading,{home()},{menu="atalhos"},{moving=deck.peek()?.key},canAct && remaining>0)
+            } else Row(verticalAlignment=Alignment.CenterVertically){
+                TextButton({home()}){Text("← Início")}
+                val title=listOf("Peneira","Revisão","Marcados","Estatísticas")[screen]
+                Text(title,Modifier.padding(start=8.dp).weight(1f),
+                    fontSize=26.sp,fontWeight=FontWeight.Bold)
+            }
+            if(busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+            if(screen==3){
+                StatisticsPage(history,trackingStart,version,busy,savings.limited)
             } else if(screen==1){
-                val item=deck.peek()
+                val item=remember(deck,remaining,undoCycle){deck.peek()}
+                val done=filtered.size-remaining-deck.skippedCount
                 for(i in 1..2){
                     deck.peek(i)?.let { upcoming ->
                         key(upcoming.key){ LaunchedEffect(upcoming){preview(upcoming)} }
                     }
                 }
-                if(!busy && filtered.isNotEmpty()){
-                    val done=filtered.size-remaining
-                    LinearProgressIndicator(progress={done.toFloat()/filtered.size},modifier=Modifier.fillMaxWidth())
-                    Text("$done de ${filtered.size} revisados",style=MaterialTheme.typography.labelLarge)
-                }
                 if(item!=null){
-                    Text("${item.day.format(DateTimeFormatter.ofPattern("dd/MM/yyyy"))}  ·  ${sizeOf(item.bytes)}  ·  ${if(item.video) "Vídeo" else "Foto"}")
-                    Text(item.folder,maxLines=1,overflow=androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                    if(!focused){
+                        val strip=remember(deck,remaining,undoCycle){
+                            (0 until minOf(remaining,30)).mapNotNull { deck.peek(it) }
+                        }
+                        Filmstrip(strip){ selected ->
+                            if(canAct && deck.bringForward(selected)){
+                                feedback=null
+                                undoCycle++
+                            }
+                        }
+                        FileDetails(item,sizeOf(item.bytes),done,filtered.size)
+                        LinearProgressIndicator(progress={done.toFloat()/filtered.size},modifier=Modifier.fillMaxWidth())
+                    }
                     fun commit(mark:Boolean){
-                        if(busy || item.key in choices || !deck.accept(item)) return
+                        if(!canAct || item.key in choices || !deck.accept(item)) return
                         decide(item.key,mark,review=true)
                         remaining=deck.remaining
                         if(mark) markedCount++
@@ -394,20 +489,49 @@ class MainActivity : ComponentActivity() {
                                     if(photo==item) commit(mark)
                                 })
                             }
+                            FocusControl(focused){focus=!focus}
                         }
                     }
-                    Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){
-                        Button({commit(true)},Modifier.weight(1f),
-                            colors=ButtonDefaults.buttonColors(peach,ink)){Text("← Marcar")}
-                        Button({commit(false)},Modifier.weight(1f),
-                            colors=ButtonDefaults.buttonColors(mint,ink)){Text("Manter →")}
+                    if(!focused){
+                        DecisionBar(canAct,canAct && deck.canUndo,
+                            mark={commit(true)},undo={undoLast()},
+                            skip={
+                                if(canAct && deck.skip(item)){
+                                    deferred.add(item.key)
+                                    remaining=deck.remaining
+                                    feedback=null
+                                    undoCycle++
+                                    android.widget.Toast.makeText(this@MainActivity,"Pulado · continua pendente",
+                                        android.widget.Toast.LENGTH_SHORT).show()
+                                }
+                            },keep={commit(false)})
+                        DestinationRow(pins,folders,item.folder,canAct,{menu="atalhos"},
+                            {moving=item.key},{path -> requestMove(item,path)})
                     }
-                    OutlinedButton({moving=item.key},Modifier.fillMaxWidth()){Text("Mover para outra pasta")}
-                } else if(!busy) Text("Tudo revisado neste filtro!")
-                Row(verticalAlignment=Alignment.CenterVertically){
-                    TextButton({undoLast()},enabled=deck.canUndo && !busy){Text("Desfazer")}
-                    FilledTonalButton({screen=2},enabled=markedCount>0){Text("Marcados ($markedCount)")}
-                    feedback?.let { (_,mark)-> BadgeText(mark,true) }
+                } else {
+                    Column(Modifier.weight(1f).fillMaxWidth(),verticalArrangement=Arrangement.Center,
+                        horizontalAlignment=Alignment.CenterHorizontally){
+                        if(!busy){
+                            Text(if(deck.skippedCount>0) "Pulados nesta revisão: ${deck.skippedCount}" else "Tudo revisado neste filtro!",
+                                style=MaterialTheme.typography.titleMedium)
+                            if(deck.skippedCount>0) Button({clearDeferred();undoCycle++}){Text("Rever pulados")}
+                            TextButton({undoLast()},enabled=canAct && deck.canUndo){Text("Desfazer")}
+                        }
+                    }
+                }
+                if(!focused){
+                    HorizontalDivider()
+                    Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
+                        feedback?.let { (_,mark)-> BadgeText(mark,true) }
+                        Spacer(Modifier.weight(1f))
+                        TextButton({
+                            if(markedCount>0){clearDeferred();screen=2} else home()
+                        },enabled=canAct){
+                            Text(if(markedCount>0) "Prosseguir ($markedCount)" else "Concluir")
+                            Spacer(Modifier.width(8.dp))
+                            Icon(painterResource(R.drawable.forward),null,Modifier.size(20.dp))
+                        }
+                    }
                 }
             } else {
                 if(marked.isEmpty() && !busy){
@@ -447,10 +571,9 @@ class MainActivity : ComponentActivity() {
     }
 
     @Composable
-    private fun SummaryCarousel(pager:PagerState, panel:Color, all:List<Item>, choices:Map<String,Boolean>,
-                                folder:String, marked:List<Item>, busy:Boolean, access:Boolean, openMarked:()->Unit,
+    private fun SummaryCarousel(pager:PagerState, all:List<Item>, choices:Map<String,Boolean>,
+                                folder:String, exact:Boolean, marked:List<Item>, busy:Boolean, openMarked:()->Unit,
                                 review:(Shortcut,LongRange)->Unit){
-        val scope=rememberCoroutineScope()
         val monday=LocalDate.now().with(DayOfWeek.MONDAY)
         val zone=ZoneId.systemDefault()
         val from=monday.atStartOfDay(zone).toEpochSecond()
@@ -467,61 +590,23 @@ class MainActivity : ComponentActivity() {
                 week to total
             }
         }
-        val bytes=remember(all,folder){all.sumOf { if(it.folder.startsWith(folder)) it.bytes else 0L }}
-        val titles=listOf("Espaço que você pode liberar","Novos nesta semana","Total sem revisão",
-            if(folder.isEmpty()) "Espaço da galeria" else "Espaço da pasta")
-        val numbers=java.text.NumberFormat.getIntegerInstance(java.util.Locale.forLanguageTag("pt-BR"))
-        val values=listOf(sizeOf(marked.sumOf {it.bytes}),numbers.format(pending.first),
-            numbers.format(pending.second),sizeOf(bytes))
-        val details=listOf("Nenhum arquivo marcado",
-            "Sem revisão · Desde "+monday.format(DateTimeFormatter.ofPattern("dd/MM")),
-            "Fotos e vídeos de toda a galeria",
-            if(folder.isEmpty()) "Fotos e vídeos de todas as pastas" else folder.trimEnd('/')+" e subpastas")
-        val color=LocalContentColor.current
-        Column(Modifier.fillMaxWidth().clip(round).background(panel)){
-            HorizontalPager(state=pager,modifier=Modifier.fillMaxWidth(),verticalAlignment=Alignment.Top){index ->
-                val mode=when(index){1 -> Shortcut.WEEK; 2 -> Shortcut.ALL; else -> null}
-                val empty=when(mode){Shortcut.WEEK -> pending.first==0; Shortcut.ALL -> pending.second==0; null -> false}
-                val enabled=access && !busy && !empty
-                val tap=if(mode!=null && enabled) Modifier.clickable(
-                    role=Role.Button,onClickLabel="Revisar "+titles[index]
-                ){ review(mode,range) } else Modifier
-                Column(Modifier.fillMaxWidth().then(tap).padding(start=20.dp,end=20.dp,top=16.dp)){
-                    Row(verticalAlignment=Alignment.CenterVertically){
-                        Text(titles[index],Modifier.weight(1f),style=MaterialTheme.typography.titleMedium)
-                        if(mode!=null && enabled) Text("Revisar →",fontWeight=FontWeight.Bold)
-                    }
-                    Text(if(busy || !access) "—" else values[index],fontSize=34.sp,
-                        lineHeight=42.sp,fontWeight=FontWeight.Bold)
-                    Box(Modifier.heightIn(min=48.dp),contentAlignment=Alignment.CenterStart){
-                        if(index==0 && marked.isNotEmpty() && access && !busy){
-                            OutlinedButton(openMarked,colors=ButtonDefaults.outlinedButtonColors(contentColor=color)){
-                                Text("Ver marcados (${marked.size})")
-                            }
-                        } else Text(when {
-                            !access -> "Permita o acesso à galeria"
-                            busy -> "Atualizando…"
-                            empty -> "Nenhum arquivo pendente"
-                            else -> details[index]
-                        },style=MaterialTheme.typography.bodyMedium,maxLines=2,
-                            overflow=androidx.compose.ui.text.style.TextOverflow.Ellipsis)
-                    }
-                }
-            }
-            Row(Modifier.align(Alignment.CenterHorizontally)){
-                repeat(pager.pageCount){index ->
-                    val active=pager.currentPage==index
-                    val width by animateDpAsState(if(active) 24.dp else 8.dp,tween(160))
-                    Box(Modifier.size(48.dp).semantics {
-                        contentDescription="Página ${index+1} de ${pager.pageCount}, ${titles[index]}"
-                    }.selectable(selected=active,role=Role.Tab,onClick={
-                        scope.launch { pager.animateScrollToPage(index) }
-                    }),contentAlignment=Alignment.Center){
-                        Box(Modifier.size(width,8.dp).background(color.copy(alpha=if(active) 1f else .36f),round))
-                    }
-                }
-            }
-        }
+        val bytes=remember(all,folder,exact){all.sumOf { if(inFolder(it.folder,folder,exact)) it.bytes else 0L }}
+        val numbers=rememberCounts()
+        val week=pending.first
+        val total=pending.second
+        HomeSummary(pager,listOf(
+            HomeMetric("ESPAÇO A LIBERAR",sizeOf(marked.sumOf { it.bytes }),
+                if(marked.isEmpty()) "Nenhum arquivo marcado" else "Ver marcados (${numbers.format(marked.size)})",
+                if(marked.isEmpty()) null else openMarked),
+            HomeMetric("NOVOS NA SEMANA",numbers.format(week),
+                if(week==0) "Nenhum arquivo pendente" else "Revisar desde "+monday.format(DateTimeFormatter.ofPattern("dd/MM")),
+                if(week==0) null else ({review(Shortcut.WEEK,range)})),
+            HomeMetric("SEM REVISÃO",numbers.format(total),
+                if(total==0) "Nenhum arquivo pendente" else "Revisar pendentes",
+                if(total==0) null else ({review(Shortcut.ALL,range)})),
+            HomeMetric(if(folder.isEmpty()) "ESPAÇO DA GALERIA" else "ESPAÇO DA PASTA",sizeOf(bytes),
+                if(folder.isEmpty()) "Todas as pastas" else folder.trimEnd('/')+(if(exact) "" else " e subpastas"))
+        ),busy)
     }
 
     @Composable
@@ -776,7 +861,7 @@ private fun BadgeText(mark:Boolean,done:Boolean){
 }
 
 @Composable
-private fun FullPage(close:()->Unit,body:@Composable ColumnScope.()->Unit){
+internal fun FullPage(close:()->Unit,body:@Composable ColumnScope.()->Unit){
     androidx.compose.ui.window.Dialog(onDismissRequest=close,
         properties=androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth=false)){
         Surface(Modifier.fillMaxSize()){
